@@ -35,12 +35,11 @@ class ZeroFlow(Optimizer):
         self.gradient_sparsity = args_ns.gradient_sparsity
         self.memory_efficient = args_ns.memory_efficient
 
-        # Generator device must match parameter tensors for sparse masking.
-        # torch.Generator only supports cpu/cuda; non-CUDA param devices use cpu.
-        param_device = next(model.parameters()).device
-        gen_device = 'cuda' if param_device.type == 'cuda' else 'cpu'
-        self.sparse_grad_rng = torch.Generator(device=gen_device)
+        # Keep the public generator for single-device callers. Sharded models
+        # need an independent, replayable stream for each parameter device.
         self.sparse_grad_random_seed = np.random.randint(int(1e9))
+        self._mask_generators = {}
+        self.sparse_grad_rng = self._mask_generator(next(model.parameters()).device)
 
         # inject model and base_optimizer
         self.inftyopt = args_ns.inftyopt
@@ -188,22 +187,46 @@ class ZeroFlow(Optimizer):
                     p.data.sub_(self.defaults.get("lr", 1e-3) * (v * jvp_.to(p.device)))
         return outputs[0], outputs[1]
 
+    def _mask_generator(self, device):
+        if device not in self._mask_generators:
+            try:
+                generator = torch.Generator(device=device)
+            except (RuntimeError, NotImplementedError):
+                if device.type in ("cpu", "cuda"):
+                    raise
+                # Some PyTorch versions lack a native generator for this backend.
+                generator = torch.Generator(device="cpu")
+            self._mask_generators[device] = generator.manual_seed(self.sparse_grad_random_seed)
+        return self._mask_generators[device]
+
+    def _reset_mask_generators(self):
+        for generator in self._mask_generators.values():
+            generator.manual_seed(self.sparse_grad_random_seed)
+
+    def _sparse_mask(self, noise, sparsity):
+        generator = self._mask_generator(noise.device)
+        if generator.device.type == "cpu" and noise.device.type != "cpu":
+            # Draw on the generator's device before transferring the boolean mask.
+            sample = torch.empty(noise.shape, dtype=noise.dtype, device="cpu")
+            return fast_random_mask_like(sample, sparsity, generator=generator).to(noise.device)
+        return fast_random_mask_like(noise, sparsity, generator=generator)
+
     def zo_perturb_parameters(self, scaling_factor=1, initial_perturbation=False, memory_efficient=False, random_seed=None):
         # if initial_perturbation:
         torch.manual_seed(random_seed if random_seed is not None else self.zo_random_seed)
-        self.sparse_grad_rng.manual_seed(self.sparse_grad_random_seed)
+        self._reset_mask_generators()
         for name, param in self.named_parameters_to_optim:
             z = torch.normal(mean=0, std=1, size=param.data.size(), device=param.data.device, dtype=param.data.dtype)
             grad_sparsity = self.get_grad_sparsity_by_name(name)
             if grad_sparsity is not None:
-                z[fast_random_mask_like(z, grad_sparsity, generator=self.sparse_grad_rng)] = 0
+                z[self._sparse_mask(z, grad_sparsity)] = 0
             param.data += z * scaling_factor * self.zo_eps
             if not memory_efficient and initial_perturbation:
                 self.state[param]['z'] = z
             
     def set_estimated_grad(self, projected_grad, memory_efficient=False, random_seed=None, cons_scale=1.0):
         torch.manual_seed(random_seed if random_seed is not None else self.zo_random_seed)
-        self.sparse_grad_rng.manual_seed(self.sparse_grad_random_seed)
+        self._reset_mask_generators()
         for name, param in self.named_parameters_to_optim:
             if not memory_efficient:
                 z = self.state[param]['z']
@@ -211,7 +234,7 @@ class ZeroFlow(Optimizer):
                 z = torch.normal(mean=0, std=1, size=param.data.size(), device=param.data.device, dtype=param.data.dtype)
                 grad_sparsity = self.get_grad_sparsity_by_name(name)
                 if grad_sparsity is not None:
-                    z[fast_random_mask_like(z, grad_sparsity, generator=self.sparse_grad_rng)] = 0
+                    z[self._sparse_mask(z, grad_sparsity)] = 0
 
             if self.use_history_grad:
                 state = self.state[param]
