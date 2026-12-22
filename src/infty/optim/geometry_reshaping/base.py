@@ -1,5 +1,6 @@
 import torch
 import contextlib
+import numpy as np
 from torch.distributed import ReduceOp
 from infty.utils.running import enable_running_stats, disable_running_stats
 
@@ -40,6 +41,7 @@ class InftyBaseOptimizer(torch.optim.Optimizer):
             self.manual_average = False
         else:
             raise ValueError('"grad_reduce" should be one of ["mean", "sum"].')
+        self._grad_reduce_mode = grad_reduce.lower()
 
     @torch.no_grad()
     def _sync_grad(self):
@@ -58,11 +60,75 @@ class InftyBaseOptimizer(torch.optim.Optimizer):
     def zero_grad(self, set_to_none: bool = False):
         self.base_optimizer.zero_grad(set_to_none)
 
+    _checkpoint_fields = (
+        "name", "adaptive", "perturb_eps", "rho", "norm_rho", "grad_norm_rho",
+        "alpha", "k", "_step_count", "strategy", "lamb", "A", "t0", "cof",
+        "grad_beta_1", "grad_beta_2", "grad_beta_3", "grad_gamma",
+    )
+    _scheduler_fields = ("rho_scheduler", "norm_rho_scheduler")
+
     def state_dict(self):
-        return self.base_optimizer.state_dict()
+        """Save wrapper and base optimizer state in a versioned checkpoint.
+
+        Recreate the same optimizer and schedulers, load the model and optimizer
+        states, then bind the runtime loss function again with set_closure().
+        """
+        scheduler_state = {}
+        for name in self._scheduler_fields:
+            scheduler = getattr(self, name, None)
+            scheduler_state[name] = (
+                scheduler.state_dict() if hasattr(scheduler, "state_dict") else None
+            )
+
+        attributes = {"grad_reduce": self._grad_reduce_mode}
+        for name in self._checkpoint_fields:
+            if hasattr(self, name):
+                value = getattr(self, name)
+                attributes[name] = value.item() if isinstance(value, np.generic) else value
+
+        return {
+            "version": 1,
+            "base_optimizer": self.base_optimizer.state_dict(),
+            "infty_optimizer": super().state_dict(),
+            "attributes": attributes,
+            "schedulers": scheduler_state,
+        }
 
     def load_state_dict(self, state_dict):
-        self.base_optimizer.load_state_dict(state_dict)
+        """Accept version 1 checkpoints and legacy base-only state dictionaries."""
+        if "base_optimizer" not in state_dict and "version" not in state_dict:
+            self.base_optimizer.load_state_dict(state_dict)
+            self.param_groups = self.base_optimizer.param_groups
+            return
+
+        if state_dict.get("version") != 1:
+            raise ValueError("Unsupported INFTY optimizer checkpoint version")
+        attributes = dict(state_dict["attributes"])
+        schedulers = state_dict["schedulers"]
+        reduce_mode = attributes.pop("grad_reduce", self._grad_reduce_mode)
+        if reduce_mode not in ("mean", "sum"):
+            raise ValueError("Invalid grad_reduce mode in checkpoint")
+        if attributes.get("name", self.name) != self.name:
+            raise ValueError("Checkpoint belongs to a different optimizer")
+        if any(k not in self._checkpoint_fields or not hasattr(self, k) for k in attributes):
+            raise ValueError("Unexpected optimizer attribute in checkpoint")
+        for name, saved in schedulers.items():
+            if name not in self._scheduler_fields:
+                raise ValueError("Unexpected scheduler in checkpoint")
+            if saved is not None and not hasattr(getattr(self, name), "load_state_dict"):
+                raise ValueError(f"Recreate {name} before loading its checkpoint")
+
+        super().load_state_dict(state_dict["infty_optimizer"])
+        self.base_optimizer.load_state_dict(state_dict["base_optimizer"])
+        self.param_groups = self.base_optimizer.param_groups
+        self.get_grad_reduce(reduce_mode)
+        for name, value in attributes.items():
+            if torch.is_tensor(value):
+                value = value.to(next(self.model.parameters()).device)
+            setattr(self, name, value)
+        for name, saved in schedulers.items():
+            if saved is not None:
+                getattr(self, name).load_state_dict(saved)
 
     def maybe_no_sync(self):
         if torch.distributed.is_initialized():
