@@ -29,33 +29,64 @@ class LookSAM(InftyBaseOptimizer):
     
     @torch.no_grad()
     def sam_perturb_weights(self):
-        grad_norm = self._grad_norm(weight_adaptive=self.adaptive)
+        params = [p for group in self.param_groups for p in group["params"]]
+        active = [p for p in params if p.grad is not None]
+        for p in params:
+            if p.grad is None:
+                self.state[p].pop("old_g", None)
+                self.state[p].pop("e_w", None)
+        if not active:
+            return
+        # Keep the scale and product in working precision. For tiny FP16
+        # gradients the scale alone may overflow even if the product is small.
+        norms = []
+        for p in active:
+            grad = self._working_precision(p.grad)
+            norms.append((grad * p.abs() if self.adaptive else grad).norm())
+        norm = torch.stack(norms).norm()
         rho = self.rho if self.rho is not None else 1.0
-        scale = rho / (grad_norm + self.perturb_eps)
-        super().perturb_weights(scale, state_g_key="old_g", ew_key="e_w", adaptive=self.adaptive, accumulate=False)
+        scale = rho / (norm + self.perturb_eps).clamp_min(torch.finfo(norm.dtype).tiny)
+        for p in active:
+            self.state[p]["old_g"] = p.grad.clone()
+            delta = self._working_precision(p.grad) * scale
+            if self.adaptive:
+                delta.mul_(self._working_precision(p).square())
+            self.state[p]["e_w"] = delta.to(p.dtype)
+            p.add_(self.state[p]["e_w"])
+
+    @staticmethod
+    def _working_precision(tensor):
+        return tensor.float() if tensor.dtype in (torch.float16, torch.bfloat16) else tensor
 
     @torch.no_grad()
     def compute_gv(self):
         for group in self.param_groups:
-            for p in group['params']:
-                if p.grad is None or 'old_grad' not in self.state[p]:
+            for p in group["params"]:
+                state = self.state[p]
+                if p.grad is None or "old_g" not in state:
+                    state.pop("gv", None)
                     continue
-                old_grad = self.state[p]['old_grad']
-                new_grad = p.grad
-                g_grad_norm = old_grad / (old_grad.norm(p=2) + 1e-8)
-                g_new_grad_norm = new_grad / (new_grad.norm(p=2) + 1e-8)
-                cos_theta = torch.sum(g_grad_norm * g_new_grad_norm)
-                gv = new_grad - new_grad.norm(p=2) * cos_theta * g_grad_norm
-                self.state[p]['gv'] = gv
+                old = self._working_precision(state["old_g"])
+                new = self._working_precision(p.grad)
+                old_norm = old.norm()
+                info = torch.finfo(old.dtype)
+                direction = old / old_norm.clamp_min(info.tiny)
+                gv = new - (new * direction).sum() * direction
+                # Do not magnify projection roundoff into a full-size correction.
+                valid = (old_norm > info.tiny) & (gv.norm() > 8 * info.eps * new.norm())
+                state["gv"] = torch.where(valid, gv, 0.0).to(p.grad.dtype)
 
     @torch.no_grad()
     def apply_gv(self):
         for group in self.param_groups:
-            for p in group['params']:
-                if p.grad is None or 'gv' not in self.state[p]:
+            for p in group["params"]:
+                if p.grad is None or "gv" not in self.state[p]:
                     continue
-                gv = self.state[p]['gv']
-                p.grad.add_(self.alpha.to(p) * (p.grad.norm(p=2) / (gv.norm(p=2) + 1e-8)) * gv)
+                gv = self._working_precision(self.state[p]["gv"])
+                grad = self._working_precision(p.grad)
+                alpha = self.alpha.to(grad) if torch.is_tensor(self.alpha) else self.alpha
+                direction = gv / gv.norm().clamp_min(torch.finfo(gv.dtype).tiny)
+                p.grad.add_(direction * (alpha * grad.norm()))
 
     def step(self, closure=None, delay=False):
         if closure:
