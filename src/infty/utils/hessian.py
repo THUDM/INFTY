@@ -18,6 +18,9 @@
 # along with PyHessian.  If not, see <http://www.gnu.org/licenses/>.
 #*
 
+from collections.abc import Mapping
+from itertools import islice
+
 import torch
 import math
 from torch.autograd import Variable
@@ -30,10 +33,10 @@ def unpack_batch(batch):
     """Unpack a dataloader batch into (inputs, targets).
 
     Accepts the common PyTorch ``(inputs, targets)`` pair and the legacy
-    PyHessian-style ``(index, inputs, targets)`` triplet. Dict batches with
+    PyHessian-style ``(index, inputs, targets)`` triplet. Mappings with
     ``inputs``/``targets`` (or ``input``/``target``) keys are also supported.
     """
-    if isinstance(batch, dict):
+    if isinstance(batch, Mapping):
         if 'inputs' in batch and 'targets' in batch:
             return batch['inputs'], batch['targets']
         if 'input' in batch and 'target' in batch:
@@ -43,13 +46,16 @@ def unpack_batch(batch):
             f"got keys={list(batch.keys())}"
         )
     if not isinstance(batch, (tuple, list)):
-        raise TypeError(f"Unsupported batch type: {type(batch)!r}")
+        if isinstance(batch, (str, bytes)):
+            raise TypeError("Expected a batch of tensors, got text or bytes")
+        # Preserve custom iterable triplets without consuming an unbounded iterator.
+        batch = tuple(islice(iter(batch), 4))
     if len(batch) == 2:
         return batch[0], batch[1]
     if len(batch) == 3:
         return batch[1], batch[2]
     raise ValueError(
-        f"Expected batch of length 2 (inputs, targets) or 3 (index, inputs, targets); got length {len(batch)}"
+        "Expected (inputs, targets) or (index, inputs, targets)"
     )
 
 
