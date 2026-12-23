@@ -122,7 +122,7 @@ class UniGrad_FS(EasyCLMultiObjOptimizer):
                 g2 = uni_grads[1, beg:end].clone()
                 norm_g1 = g1.norm()
                 norm_g2 = g2.norm()
-                s_t = torch.dot(g1, g2) / (norm_g1 * norm_g2 + 1e-8)
+                s_t = self._gradient_cosine(g1, g2, norm_g1, norm_g2)
                 self._append_similarity(s_t)
                 S_T = self.S_T[k]
                 g1_new = g1

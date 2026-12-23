@@ -259,6 +259,7 @@ visualize_conflicts(
 
 The API only exports the top-level cosine-similarity curve and `sim_list_task*.pt`.
 The optimizer must expose `sim_list` or `sim_arr`, or you may pass `sim_values` / `conflict_records`.
+GradVac and UniGrad_FS bound the gradient cosine to `[-1, 1]` before computing projection weights and recording conflict diagnostics.
 
 ### `visualize_trajectory`
 
