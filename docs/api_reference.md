@@ -137,7 +137,7 @@ Zeroth-order and forward-gradient optimizer.
 | `zo_eps` | `0.001` | Perturbation scale. |
 | `use_history_grad` | `False` | Whether to smooth estimated directions. |
 | `alpha` | `0.9` | Smoothing coefficient. |
-| `gradient_sparsity` | `None` | Optional sparsity mask ratio or per-parameter dictionary. |
+| `gradient_sparsity` | `None` | Probability of masking each perturbation entry, or a dictionary of probabilities by parameter name. Use `0.0` to keep all entries and `1.0` to mask all entries. |
 | `memory_efficient` | `False` | Recompute random directions instead of storing them. |
 
 Supported `inftyopt` values:
