@@ -38,15 +38,15 @@ def random_mask_like(tensor, nonzero_ratio, generator=None):
 @torch.no_grad()
 def fast_random_mask_like(tensor, nonzero_ratio, generator=None):
     """
-    A much faster version of random_zero_mask_like, but the sparsity is not guaranteed.
+    Sample each mask entry independently with probability ``nonzero_ratio``.
+    Unlike ``random_mask_like``, the exact number of True entries can vary.
 
     Examples
     --------
-    >>> fast_random_mask_like(torch.randn(10, 10), 0.1).count_nonzero() < 20
-    tensor(True)
+    >>> fast_random_mask_like(torch.randn(10, 10), 0.0).count_nonzero()
+    tensor(0)
     """
-    mask = torch.empty_like(tensor).normal_(generator=generator) < nonzero_ratio
-    return mask.bool()
+    return torch.empty_like(tensor).uniform_(generator=generator) < nonzero_ratio
 
 
 @torch.no_grad()

@@ -42,6 +42,17 @@ def build(device, memory_efficient):
     return model, optimizer
 
 
+@pytest.mark.parametrize("sparsity", [0.0, 0.1, 1.0])
+def test_sparse_mask_respects_probability(sparsity):
+    _, opt = build("cpu", False)
+    opt._reset_mask_generators()
+    mask = opt._sparse_mask(torch.empty(100_000), sparsity)
+    if sparsity in (0.0, 1.0):
+        assert mask.count_nonzero().item() == int(sparsity * mask.numel())
+    else:
+        assert mask.float().mean().item() == pytest.approx(sparsity, abs=0.01)
+
+
 @pytest.mark.parametrize("memory_efficient", [False, True])
 @pytest.mark.parametrize("device", [
     "cpu",
