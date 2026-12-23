@@ -3,6 +3,24 @@ import torch
 
 
 @pytest.mark.parametrize("optimizer_name", ["gradvac", "unigrad_fs"])
+def test_opposite_gradients_keep_updates_finite(optimizer_name):
+    from infty.optim import GradVac, UniGrad_FS
+
+    cls = GradVac if optimizer_name == "gradvac" else UniGrad_FS
+    model = torch.nn.Linear(2, 1, bias=False)
+    optimizer = cls(model.parameters(), torch.optim.SGD(model.parameters(), lr=0.1), model, {"task_id": 1})
+    initial = model.weight.detach().clone()
+    optimizer.set_closure(lambda: (None, [model.weight.sum(), -model.weight.sum()]))
+    optimizer.step()
+
+    torch.testing.assert_close(model.weight, initial)
+    assert -1.0 <= optimizer.sim_list[-1] <= 1.0
+    record = optimizer.conflict_records[-1]
+    assert record["cos_before"] == optimizer.sim_list[-1]
+    assert -1.0 <= record["cos_after"] <= 1.0
+
+
+@pytest.mark.parametrize("optimizer_name", ["gradvac", "unigrad_fs"])
 def test_conflict_optimizers_expose_sim_list_expand_thresholds_and_record_diagnostics(optimizer_name):
     from infty.optim import GradVac, UniGrad_FS
 

@@ -111,6 +111,11 @@ class EasyCLMultiObjOptimizer(torch.optim.Optimizer):
     def _advance_conflict_iteration(self):
         self._conflict_iteration += 1
 
+    @staticmethod
+    def _gradient_cosine(g1, g2, norm1, norm2):
+        # Rounding can push opposite gradients below -1 and make sqrt(1 - cosine**2) invalid.
+        return (torch.dot(g1, g2) / (norm1 * norm2 + 1e-8)).clamp(-1.0, 1.0)
+
     def _build_conflict_record(
         self,
         g_old,
@@ -137,7 +142,7 @@ class EasyCLMultiObjOptimizer(torch.optim.Optimizer):
         g_new = g_new.detach()
         norm_old = g_old.norm()
         norm_new = g_new.norm()
-        cos_before = torch.dot(g_old, g_new) / (norm_old * norm_new + eps)
+        cos_before = self._gradient_cosine(g_old, g_new, norm_old, norm_new)
 
         if threshold is None:
             threshold_value = 0.0
@@ -155,7 +160,7 @@ class EasyCLMultiObjOptimizer(torch.optim.Optimizer):
         else:
             g_new_after = g_new_after.detach()
 
-        cos_after = torch.dot(g_old_after, g_new_after) / (g_old_after.norm() * g_new_after.norm() + eps)
+        cos_after = self._gradient_cosine(g_old_after, g_new_after, g_old_after.norm(), g_new_after.norm())
         if update_vector is None:
             update_vector = g_old_after + g_new_after
         update_vector = update_vector.detach()
